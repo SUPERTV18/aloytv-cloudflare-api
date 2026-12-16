@@ -1,4 +1,4 @@
-const BASE = "https://aloytv.co";
+const BASES = ["https://aloytv.co", "https://aloytv.me"];
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
@@ -30,7 +30,7 @@ function decodeHtmlEntities(value) {
     .replace(/&gt;/g, ">");
 }
 
-async function fetchText(url, referer = `${BASE}/`) {
+async function fetchText(url, referer = url) {
   let lastError;
 
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -47,12 +47,16 @@ async function fetchText(url, referer = `${BASE}/`) {
       });
 
       if (!response.ok) {
-        throw new Error(`Upstream HTTP ${response.status}`);
+        const error = new Error(`HTTP ${response.status} at ${new URL(url).hostname}`);
+        error.status = response.status;
+        throw error;
       }
 
       return await response.text();
     } catch (error) {
       lastError = error;
+      // A 404 is definitive; retrying the same missing URL cannot help.
+      if (error?.status === 404) break;
     }
   }
 
@@ -62,40 +66,68 @@ async function fetchText(url, referer = `${BASE}/`) {
 function extractServerUrls(pageHtml) {
   const matches =
     pageHtml.match(
-      /https?:\/\/(?!aloytv\.co|fonts\.|api\.w\.org|wp-statistics|bvtpk\.com|tagivi\.com|static\.cloudflareinsights)[^\s"'<>\\]+/gi
+      /https?:\\/\\/(?!aloytv\\.(?:co|me)|fonts\\.|api\\.w\\.org|wp-statistics|bvtpk\\.com|tagivi\\.com|static\\.cloudflareinsights)[^\\s"'<>\\\\]+/gi
     ) || [];
 
   return [...new Set(matches)]
-    .filter(
-      (url) =>
-        !url.endsWith("aloytv.app/") &&
-        !url.endsWith("aloytv.blog/") &&
-        !url.endsWith("aloytv.tech/")
+    .map((url) => decodeHtmlEntities(url).replace(/&amp;.*$/, (x) => x))
+    .filter((url) =>
+      !url.endsWith("aloytv.app/") &&
+      !url.endsWith("aloytv.blog/") &&
+      !url.endsWith("aloytv.tech/")
     )
     .sort();
 }
 
+async function loadServersPage(slug) {
+  const paths = [
+    `/watch/${encodeURIComponent(slug)}/servers/`,
+    `/${encodeURIComponent(slug)}/servers/`,
+    `/${encodeURIComponent(slug)}/`,
+  ];
+  const attempts = [];
+  const collected = new Set();
+
+  for (const base of BASES) {
+    for (const path of paths) {
+      const pageUrl = `${base}${path}`;
+      try {
+        const html = await fetchText(pageUrl, `${base}/`);
+        const urls = extractServerUrls(html);
+        for (const item of urls) collected.add(item);
+        // Continue through fallbacks if this is a post page without embedded servers.
+        if (urls.length) {
+          return { servers: [...collected].sort(), source: pageUrl };
+        }
+        attempts.push(`${pageUrl}: no external server links`);
+      } catch (error) {
+        attempts.push(`${pageUrl}: ${error?.message || "request failed"}`);
+      }
+    }
+  }
+
+  if (collected.size) return { servers: [...collected].sort(), source: "" };
+  const error = new Error("Could not locate a server page. " + attempts.join(" | "));
+  error.stage = "servers_page";
+  throw error;
+}
+
 async function resolveStream(slug) {
-  const serversUrl = `${BASE}/watch/${encodeURIComponent(slug)}/servers/`;
-  const pageHtml = await fetchText(serversUrl, `${BASE}/${encodeURIComponent(slug)}/`);
-  const servers = extractServerUrls(pageHtml);
+  const page = await loadServersPage(slug);
+  const servers = page.servers;
   const okLinks = servers.filter((url) => url.includes("ok.ru/videoembed/"));
 
   for (const okUrl of okLinks) {
     try {
       const okHtml = await fetchText(okUrl, okUrl);
       const match = okHtml.match(/data-options="([^"]+)"/);
-
       if (!match) continue;
 
       const decoded = decodeHtmlEntities(match[1]);
       const options = JSON.parse(decoded);
       let metadata = options?.flashvars?.metadata;
 
-      if (typeof metadata === "string") {
-        metadata = JSON.parse(metadata);
-      }
-
+      if (typeof metadata === "string") metadata = JSON.parse(metadata);
       if (!metadata || typeof metadata !== "object") continue;
 
       const mp4 = (Array.isArray(metadata.videos) ? metadata.videos : [])
@@ -106,16 +138,15 @@ async function resolveStream(slug) {
         }));
 
       const hls = metadata.hlsManifestUrl || "";
-
       if (mp4.length || hls) {
-        return { mode: "direct", hls, mp4, servers };
+        return { mode: "direct", hls, mp4, servers, source: page.source };
       }
     } catch {
-      // Continue to the next available OK.ru embed.
+      // Try the next available OK.ru embed.
     }
   }
 
-  return { mode: "no_direct", hls: "", mp4: [], servers };
+  return { mode: "no_direct", hls: "", mp4: [], servers, source: page.source };
 }
 
 export default {
@@ -135,6 +166,7 @@ export default {
         service: "AloyTV Resolver API",
         status: "online",
         endpoint: "/api/resolve?slug=POST_SLUG",
+        supportedDomains: BASES,
       });
     }
 
@@ -144,7 +176,6 @@ export default {
 
     const slug = (url.searchParams.get("slug") || "").trim();
 
-    // Accept WordPress-style post slugs only; reject URLs and path fragments.
     if (!slug || slug.length > 180 || !/^[a-zA-Z0-9_-]+$/.test(slug)) {
       return jsonResponse(
         { mode: "error", error: "Invalid or missing slug" },
@@ -159,6 +190,7 @@ export default {
       return jsonResponse(
         {
           mode: "error",
+          stage: error?.stage || "resolve",
           error: String(error?.message || "Resolver failed"),
         },
         502
