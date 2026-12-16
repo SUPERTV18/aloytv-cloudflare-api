@@ -1,0 +1,6 @@
+{
+  "name": "aloytv-resolver-api",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-16",
+  "workers_dev": true
+}
