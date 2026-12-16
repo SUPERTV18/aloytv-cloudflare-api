@@ -112,6 +112,55 @@ async function loadServersPage(slug) {
   throw error;
 }
 
+function isAllowedMediaUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && (parsed.hostname === "okcdn.ru" || parsed.hostname.endsWith(".okcdn.ru"));
+  } catch { return false; }
+}
+
+function makeProxyUrl(upstreamUrl, requestUrl) {
+  const proxy = new URL("/proxy", requestUrl);
+  proxy.searchParams.set("url", upstreamUrl);
+  return proxy.toString();
+}
+
+function rewritePlaylist(body, upstreamUrl, requestUrl) {
+  return body.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith("#")) {
+      return line.replace(/URI="([^"]+)"/g, (whole, uri) => {
+        const absolute = new URL(uri, upstreamUrl).toString();
+        return isAllowedMediaUrl(absolute) ? "URI=\"" + makeProxyUrl(absolute, requestUrl) + "\"" : whole;
+      });
+    }
+    const absolute = new URL(trimmed, upstreamUrl).toString();
+    return isAllowedMediaUrl(absolute) ? makeProxyUrl(absolute, requestUrl) : line;
+  }).join("\n");
+}
+
+async function proxyMedia(request, upstreamUrl) {
+  if (!isAllowedMediaUrl(upstreamUrl)) return new Response("Blocked upstream host", { status: 403 });
+  const headers = new Headers({ "User-Agent": UA, "Referer": "https://ok.ru/", "Accept": "*/*" });
+  const range = request.headers.get("Range");
+  if (range) headers.set("Range", range);
+  const upstream = await fetch(upstreamUrl, { method: "GET", headers, redirect: "follow", signal: AbortSignal.timeout(25000) });
+  const contentType = upstream.headers.get("Content-Type") || "";
+  const path = new URL(upstreamUrl).pathname;
+  const isPlaylist = /mpegurl|m3u8/i.test(contentType) || /\.m3u8(?:$|\?)/i.test(path);
+  if (isPlaylist && upstream.ok) {
+    const body = rewritePlaylist(await upstream.text(), upstream.url || upstreamUrl, new URL(request.url));
+    return new Response(body, { status: upstream.status, headers: { "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } });
+  }
+  const out = new Headers({ "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store", "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges" });
+  for (const name of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"]) {
+    const value = upstream.headers.get(name);
+    if (value) out.set(name, value);
+  }
+  return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
 async function resolveStream(slug) {
   const page = await loadServersPage(slug);
   const servers = page.servers;
@@ -166,15 +215,23 @@ export default {
         service: "AloyTV Resolver API",
         status: "online",
         endpoint: "/api/resolve?slug=POST_SLUG",
+        playEndpoint: "/play/POST_SLUG",
         supportedDomains: BASES,
       });
     }
 
-    if (url.pathname !== "/api/resolve") {
+    if (url.pathname === "/proxy") {
+      try { return await proxyMedia(request, url.searchParams.get("url") || ""); }
+      catch (error) { return new Response(String(error?.message || "Media proxy failed"), { status: 502 }); }
+    }
+
+    const playMatch = url.pathname.match(/^\/play\/([a-zA-Z0-9_-]+)\/?$/);
+    const isPlayRoute = Boolean(playMatch);
+    if (url.pathname !== "/api/resolve" && !isPlayRoute) {
       return jsonResponse({ mode: "error", error: "Not found" }, 404);
     }
 
-    const slug = (url.searchParams.get("slug") || "").trim();
+    const slug = (isPlayRoute ? playMatch[1] : url.searchParams.get("slug") || "").trim();
 
     if (!slug || slug.length > 180 || !/^[a-zA-Z0-9_-]+$/.test(slug)) {
       return jsonResponse(
@@ -185,6 +242,10 @@ export default {
 
     try {
       const result = await resolveStream(slug);
+      if (isPlayRoute) {
+        if (!result.hls) return new Response("No HLS stream available for this episode", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        return await proxyMedia(request, result.hls);
+      }
       return jsonResponse(result);
     } catch (error) {
       return jsonResponse(
