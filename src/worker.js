@@ -66,11 +66,11 @@ async function fetchText(url, referer = url) {
 function extractServerUrls(pageHtml) {
   const matches =
     pageHtml.match(
-      /https?:\\/\\/(?!aloytv\\.(?:co|me)|fonts\\.|api\\.w\\.org|wp-statistics|bvtpk\\.com|tagivi\\.com|static\\.cloudflareinsights)[^\\s"'<>\\\\]+/gi
+      /https?:\/\/(?!aloytv\.(?:co|me)|fonts\.|api\.w\.org|wp-statistics|bvtpk\.com|tagivi\.com|static\.cloudflareinsights)[^\s"'<>\\]+/gi
     ) || [];
 
   return [...new Set(matches)]
-    .map((url) => decodeHtmlEntities(url).replace(/&amp;.*$/, (x) => x))
+    .map((url) => decodeHtmlEntities(url))
     .filter((url) =>
       !url.endsWith("aloytv.app/") &&
       !url.endsWith("aloytv.blog/") &&
